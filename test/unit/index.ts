@@ -3511,6 +3511,60 @@ describe('waitForChange() arguments', () => {
     });
 });
 
+// Calls measure() until it returns less than `limit`, at most `attempts`
+// times, and returns every measurement: the last one is below the limit
+// unless none was.
+async function measureUntilBelow(
+    limit: number,
+    attempts: number,
+    measure: () => Promise<number>
+): Promise<number[]> {
+    const measurements: number[] = [];
+    while (measurements.length < attempts) {
+        const measurement = await measure();
+        measurements.push(measurement);
+        if (measurement < limit) {
+            break;
+        }
+    }
+    return measurements;
+}
+
+// The CPU time, in ms, this process uses in the next `ms`: every thread's,
+// so the test runner's and V8's own as well as the addon's
+async function cpuUsedOver(ms: number): Promise<number> {
+    const before = process.cpuUsage();
+    await new Promise((r) => setTimeout(r, ms));
+    const used = process.cpuUsage(before);
+    return (used.user + used.system) / 1000;
+}
+
+describe('measureUntilBelow()', () => {
+    // Measurements handed out in order, then 0 for as long as it is asked
+    const scripted = (values: number[]) => {
+        const remaining = [...values];
+        return () => Promise.resolve(remaining.shift() ?? 0);
+    };
+
+    it('takes one measurement when the first is below the limit', async () => {
+        assert.deepStrictEqual(await measureUntilBelow(25, 4, scripted([3, 90])), [3]);
+    });
+
+    it('measures again after one at or above the limit, and stops at the first below it', async () => {
+        assert.deepStrictEqual(
+            await measureUntilBelow(25, 4, scripted([125, 25, 24, 90])),
+            [125, 25, 24]
+        );
+    });
+
+    it('gives up after the attempts it was allowed', async () => {
+        assert.deepStrictEqual(
+            await measureUntilBelow(25, 4, scripted([85, 90, 85, 88, 3])),
+            [85, 90, 85, 88]
+        );
+    });
+});
+
 describe('Idle reader monitor', () => {
     // With nothing changing, the monitor should sit in SCardGetStatusChange.
     // A wait that returned at once every time - say, a PnP dwCurrentState
@@ -3534,15 +3588,24 @@ describe('Idle reader monitor', () => {
             throw err;
         }
         try {
-            await new Promise((r) => setTimeout(r, 500));
-            const before = process.cpuUsage();
+            // Two of the monitor's cycles (a wait's 1 s timeout and the
+            // re-list after it, or with no PC/SC service the 1 s pause
+            // between attempts to reach it): a monitor that is going to
+            // spin is spinning by now
             await new Promise((r) => setTimeout(r, 2000));
-            const used = process.cpuUsage(before);
-            const ms = (used.user + used.system) / 1000;
             // Idle is about 1 ms a second; a spinning monitor uses ~170 ms
             // a second even when most of each wait's work happens in the
-            // PC/SC service
-            assert(ms < 100, `the monitor used ${ms.toFixed(0)} ms of CPU in 2 s`);
+            // PC/SC service. A spin never lets up, so one quiet half second
+            // shows there isn't one, while the rest of the process (the
+            // test runner, V8) can have a burst of work in a window without
+            // failing the test. Windows counts CPU time in 15.6 ms ticks:
+            // the limit allows a window one.
+            const windows = await measureUntilBelow(25, 4, () => cpuUsedOver(500));
+            const report = `CPU used in consecutive 500 ms windows: ${windows
+                .map((ms) => ms.toFixed(0))
+                .join(', ')} ms`;
+            t.diagnostic(report);
+            assert(windows[windows.length - 1] < 25, `the monitor never idled. ${report}`);
         } finally {
             monitor.stop();
         }
