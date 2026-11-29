@@ -3523,8 +3523,11 @@ describe('Idle reader monitor', () => {
             };
         };
         const monitor = new addon.ReaderMonitor();
+        const errors: MonitorEvent[] = [];
         try {
-            monitor.start(() => {});
+            monitor.start((event) => {
+                if (event.type === 'error') errors.push(event);
+            });
         } catch (err) {
             const code = (err as { code?: number }).code;
             if (code !== undefined && NO_SERVICE_CODES.includes(code)) {
@@ -3535,6 +3538,12 @@ describe('Idle reader monitor', () => {
         }
         try {
             await new Promise((r) => setTimeout(r, 500));
+            for (let i = 0; i < 5; i++) {
+                const b = process.cpuUsage();
+                await new Promise((r) => setTimeout(r, 2000));
+                const u = process.cpuUsage(b);
+                console.log(`MEASURE ${process.platform} errors=${errors.length} user=${u.user / 1000} system=${u.system / 1000}`);
+            }
             const before = process.cpuUsage();
             await new Promise((r) => setTimeout(r, 2000));
             const used = process.cpuUsage(before);
