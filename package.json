@@ -28,9 +28,7 @@
     },
     "typesVersions": {
         "*": {
-            "types": [
-                "./dist/lib/types.d.ts"
-            ]
+            "types": ["./dist/lib/types.d.ts"]
         }
     },
     "gypfile": true,
