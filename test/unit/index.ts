@@ -3515,7 +3515,10 @@ describe('Idle reader monitor', () => {
     // With nothing changing, the monitor should sit in SCardGetStatusChange.
     // A wait that returned at once every time - say, a PnP dwCurrentState
     // the platform always reads as out of date - would spin a core instead.
-    it('does not spin while nothing changes', async (t) => {
+    // Where there's no PC/SC service (CI's Windows runners) the monitor is
+    // in its once-a-second recovery loop instead, which shouldn't spin
+    // either.
+    it('does not spin while nothing changes', async () => {
         const addon = require(addonPath) as {
             ReaderMonitor: new () => {
                 start(callback: (event: MonitorEvent) => void): void;
@@ -3523,26 +3526,29 @@ describe('Idle reader monitor', () => {
             };
         };
         const monitor = new addon.ReaderMonitor();
-        try {
-            monitor.start(() => {});
-        } catch (err) {
-            const code = (err as { code?: number }).code;
-            if (code !== undefined && NO_SERVICE_CODES.includes(code)) {
-                t.skip(`no PC/SC service: ${(err as Error).message}`);
-                return;
-            }
-            throw err;
-        }
+        monitor.start(() => {});
         try {
             await new Promise((r) => setTimeout(r, 500));
-            const before = process.cpuUsage();
-            await new Promise((r) => setTimeout(r, 2000));
-            const used = process.cpuUsage(before);
-            const ms = (used.user + used.system) / 1000;
+            // process.cpuUsage() covers the whole process, and on CI
+            // something unrelated (GC, the JIT) now and then uses 30 to
+            // 110 ms in one go. A spinning monitor spins all the time, so
+            // judge by the quietest of three windows.
+            const windows: number[] = [];
+            for (let i = 0; i < 3; i++) {
+                const before = process.cpuUsage();
+                await new Promise((r) => setTimeout(r, 1000));
+                const used = process.cpuUsage(before);
+                windows.push((used.user + used.system) / 1000);
+            }
             // Idle is about 1 ms a second; a spinning monitor uses ~170 ms
             // a second even when most of each wait's work happens in the
             // PC/SC service
-            assert(ms < 100, `the monitor used ${ms.toFixed(0)} ms of CPU in 2 s`);
+            const quietest = Math.min(...windows);
+            assert(
+                quietest < 50,
+                `the monitor used at least ${quietest.toFixed(0)} ms of CPU in each of three ` +
+                    `1 s windows (${windows.map((ms) => ms.toFixed(0)).join(', ')})`
+            );
         } finally {
             monitor.stop();
         }
