@@ -512,6 +512,12 @@ Or run `pcscd` inside the container with USB passthrough:
 docker run --privileged -v /dev/bus/usb:/dev/bus/usb myapp
 ```
 
+## Correctness
+
+The native addon's concurrency is modelled in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) and checked with the TLC model checker. The specs cover the reader monitor (its start, stop and teardown lifecycle, and whether JS is told about every reader and card) and `Context.waitForChange()`. CI re-runs them whenever they change.
+
+The models describe the design, within small bounds, and only pcsc-lite's PC/SC semantics; they are not a proof of the C++ code. They found four bugs in 3.8.0, all since fixed and kept as regression checks. See [`spec/README.md`](spec/README.md) for the findings and for what the models leave out.
+
 ## Migrating from v1.x
 
 Version 2.0 is a complete rewrite using N-API for stability across Node.js versions.
