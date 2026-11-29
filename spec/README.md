@@ -1,24 +1,30 @@
-# smartcard's ReaderMonitor in TLA+
+# smartcard's ReaderMonitor and waitForChange() in TLA+
 
-Two TLA+ specifications of the native `ReaderMonitor`
-([`src/reader_monitor.cpp`](../src/reader_monitor.cpp)), model-checked with
-TLC. `Design = "current"` models the monitor as it is now. `Design = "v3.8"`
-models it as released in smartcard 3.8.0 (`master` at `f3d782e`), where the
-specs found findings 1–4; the line links below point at that commit. When the
-monitor changes, the specs should change in the same PR.
+TLA+ specifications of the native `ReaderMonitor`
+([`src/reader_monitor.cpp`](../src/reader_monitor.cpp)) and of
+`Context.waitForChange()`
+([`src/async_workers.cpp`](../src/async_workers.cpp),
+[`src/pcsc_context.cpp`](../src/pcsc_context.cpp)), model-checked with
+TLC. `Design = "current"` models the code as it is now. For the monitor,
+`Design = "v3.8"` models it as released in smartcard 3.8.0 (`master` at
+`f3d782e`), where the specs found findings 1–4; the line links below point
+at that commit. For `waitForChange()`, `Design = "pre161"` models it as it
+was before #161 (see [waitForChange()](#waitforchange)). When the monitor or
+`waitForChange()` changes, the specs should change in the same PR.
 
 | Spec | Question |
 |---|---|
 | `MonitorLifecycle.tla` | Can `start()`, `stop()`, the destructor or Node's teardown deadlock, hang or crash? Covers the JS thread, the monitor thread, `mutex_`, `SCardCancel` and the thread-safe function (tsfn). |
 | `MonitorEvents.tla` | Is JS told about every reader and card? Covers the monitor loop against pcscd. |
+| `WaitLifecycle.tla` | Do `cancel()` and `close()` end every pending `waitForChange()`, does every call return, and can teardown hang or crash? Covers the JS thread, each wait's thread and PC/SC context, its `mutex_`, `SCardCancel`, pcsc-lite's locks and the wait's tsfn. |
 
 ## Running
 
 You need Java 11 or later. `spec/check.sh` runs every config in `cfg/` and
 checks that TLC returns the verdict written on the config's first line. An
 optional second line, `\* Trace:`, gives text the counterexample must contain,
-such as which crash it reaches. It takes about 3 minutes on a laptop and
-5 to 10 in CI. CI
+such as which crash it reaches. It takes about 8 minutes on a laptop and
+10 to 15 in CI. CI
 (`.github/workflows/spec.yml`) runs it when `spec/` changes. On first use,
 `tlc.sh` downloads `tla2tools.jar` v1.7.4 into `.tools/` and checks its
 SHA-256.
@@ -66,7 +72,7 @@ Two ideas have no counterpart in Z:
 | `Lifecycle-notimeout` | What if the wait had no timeout? | `stop()` can hang forever |
 | `Lifecycle-teardown` | Node tears down the environment while the monitor runs | No errors |
 | `Lifecycle-v3.8-teardown` | 3.8.0: the same | Use-after-free (finding 4) |
-| `Lifecycle-hookorder` | What if `start()` added its teardown hook before creating the tsfn? | Use-after-free |
+| `Lifecycle-hookorder` | What if `start()` added its teardown hook before creating the tsfn? | No errors: the order doesn't matter |
 | `Lifecycle-pre157-delivery` | Teardown with events still queued, delivered as before #157 | `std::terminate` (finding 5) |
 | `Lifecycle-pre157-leak` | The same: the events Node drains | Leaked (finding 5) |
 | `Events-current` | The current monitor, with pcsc-lite 2.3.0 or later: every event makes sense, JS learns every reader and card, and the loop keeps waiting (3 readers, 6 world steps) | No errors |
@@ -79,6 +85,14 @@ Two ideas have no counterpart in Z:
 | `Events-v3.8-newreader` | 3.8.0: JS learns about every reader that is plugged in | Violated (finding 2) |
 | `Events-v3.8-gonereader` | 3.8.0: JS learns about every reader that goes away | Violated (finding 3) |
 | `Events-v3.8-deaf` | 3.8.0: JS learns whether each reader holds a card | Violated (finding 3) |
+| `Wait-current` | `waitForChange()` with 2 waits, `cancel()`, `close()` and `listReaders()`, and `cancel()` retrying until the wait returns: every call returns, `cancel()` and `close()` end every pending wait, every wait is settled and freed, and no thread blocks on a lock holding pcsc-lite's global lock | No errors (120k states) |
+| `Wait-teardown` | The same, with Node tearing the environment down | No errors |
+| `Wait-wide` | The invariants alone, with more of pcscd, a teardown, and `cancel()` giving up after 2 attempts as the code does after 200 | No errors (3M states) |
+| `Wait-giveup` | What if a wait doesn't reach the point where it can be cancelled before `cancel()` stops trying? | Violated: the wait goes on (see [waitForChange()](#waitforchange)) |
+| `Wait-pre161-cancel` | Before #161: a `cancel()` that comes before the wait begins | Violated: the wait goes on |
+| `Wait-pre161-list` | Before #161: `listReaders()` with a wait pending | The JS thread blocks until the wait ends |
+| `Wait-pre161-close` | Before #161: `close()` with a wait pending | The same |
+| `Wait-pre161-twowaits` | Before #161: `cancel()` with two waits pending | The JS thread blocks until the first wait ends |
 
 The two pre-#139 configs reproduce, step for step, the two bugs that #139's
 commit message describes. A human reviewer found those bugs; TLC finds them
@@ -165,10 +179,15 @@ has already deleted. If the destructor runs after that, its
 `tsfn_.Release()` ([`reader_monitor.cpp:75-78`](https://github.com/tomkp/smartcard/blob/f3d782eb1a57603ae1934dc90dba2feeb9715281/src/reader_monitor.cpp#L75-L78)) touches the deleted tsfn as
 well.
 
-At teardown, Node's tsfn cleanup hook deletes the tsfn whatever its thread
-count. In [`src/node_api.cc`](https://github.com/nodejs/node/blob/v22.x/src/node_api.cc), `Cleanup` calls `CloseHandlesAndMaybeDelete(true)`,
-which reaches `Finalize`, then `EmptyQueueAndDelete`, then `delete this`. The
-finalizer's `sessionActive = false` is only checked at the top of the loop
+At teardown, Node deletes the tsfn whatever its thread count. In
+[`src/node_api.cc`](https://github.com/nodejs/node/blob/v22.x/src/node_api.cc),
+the tsfn's cleanup hook, `Cleanup`, calls `CloseHandlesAndMaybeDelete(true)`,
+which marks it closing and schedules `uv_close`. Once every cleanup hook
+has run, Node closes handles
+([`Environment::RunCleanup`](https://github.com/nodejs/node/blob/v22.x/src/env.cc)),
+and the close callback runs `Finalize`, then `EmptyQueueAndDelete`, then
+`delete this`. Until then a push to the closing tsfn is refused
+(`napi_closing`), which is harmless. The finalizer's `sessionActive = false` is only checked at the top of the loop
 and just after the wait, so a thread that has already passed those checks
 still pushes.
 
@@ -228,10 +247,12 @@ the loop runs once more) before the cleanup hooks.
   cancel does nothing and `join()` waits for the timeout. With `INFINITE` it
   would wait forever (`Lifecycle-notimeout`). So `stop()` can block the JS
   thread for up to about 1 s, by design.
-- **The order of the teardown hook** (fix 4). `start()` adds its env
-  cleanup hook *after* creating the tsfn. Node runs cleanup hooks newest
-  first, so the monitor stops while the tsfn is alive. Added before, the
-  tsfn's hook runs first and the crash comes back (`Lifecycle-hookorder`).
+- **When the teardown hook joins** (fix 4). The hook must join the
+  monitor thread before Node closes handles, and Node closes them only
+  once every cleanup hook has run. So the order of `start()`'s hook and
+  the tsfn's own doesn't matter (`Lifecycle-hookorder` passes): the tsfn's
+  hook only starts closing it. Taking the join out of the hook does
+  matter: TLC then finds the use-after-free again.
 
 ## Fixes
 
@@ -258,12 +279,10 @@ fix 4.
    error path (one `error` a second, still re-listing), so a lasting failure
    can't spin.
 4. **Teardown.** `start()` adds an environment cleanup hook
-   (`napi_add_env_cleanup_hook`) straight after creating the tsfn. Node runs
-   cleanup hooks newest first
-   ([`src/cleanup_queue.cc`](https://github.com/nodejs/node/blob/v24.x/src/cleanup_queue.cc)),
-   so at teardown this hook runs before the tsfn's own. It stops the monitor
-   as `stop()` does (cancel, join, release), and only then does Node delete
-   the tsfn. `stop()` and the destructor remove the hook.
+   (`napi_add_env_cleanup_hook`) after creating the tsfn. At teardown it
+   stops the monitor as `stop()` does (cancel, join, release). Node deletes
+   the tsfn only once every cleanup hook has run, so the monitor thread is
+   gone by then. `stop()` and the destructor remove the hook.
    `Lifecycle-teardown` checks this design, including that the hook returns
    (`TeardownReturns`); with the join taken out of the hook, TLC finds the
    use-after-free again. A worker that exits or is terminated with its
@@ -325,6 +344,97 @@ Like `stop()`, the teardown hook waits for the monitor thread: normally
 up to the 1 s wait timeout. (The 1 s pause between retries on the error
 path is cut short.) So a worker with a running monitor can take up to a
 second to exit.
+
+## waitForChange()
+
+`WaitLifecycle.tla` models `waitForChange()`, `cancel()`, `close()` and
+`listReaders()` on one `Context`, Node's event loop and environment
+teardown, and the part of pcsc-lite that matters for them. In
+[`src/winscard_clnt.c`](https://github.com/LudovicRousseau/PCSC/blob/master/src/winscard_clnt.c),
+every call takes a global lock. `SCardGetStatusChange` and
+`SCardReleaseContext` then lock their context while still holding it, and
+a wait keeps its context locked for as long as it lasts. `SCardCancel`
+ends a wait only while the wait is blocked on pcscd, which it marks with
+the context's `cancellable` flag. At any other moment, such as while the
+wait is registering with pcscd or comparing reader states, the cancel does
+nothing. The model assumes pcscd answers: each call's exchange with it is
+one step.
+
+### Before #161
+
+#161 fixed three bugs, found by tests. The model reproduces each one, step
+for step, against `Design = "pre161"` (#158, at `698e2d9`, where every wait
+used the `Context`'s own PC/SC context):
+
+- **A `cancel()` that comes too early is lost** (`Wait-pre161-cancel`).
+  `cancel()` called `SCardCancel` once. If the wait had locked the context
+  but wasn't yet blocked on pcscd, the cancel did nothing, and the wait
+  went on (with no timeout, forever). On macOS `waitForChange();
+  cancel()` did this every time.
+- **`listReaders()` and `close()` block** (`Wait-pre161-list`,
+  `Wait-pre161-close`). Each locks
+  the context the wait holds, so the JS thread waited until the wait
+  ended.
+- **A second wait blocks every PC/SC call** (`Wait-pre161-twowaits`). The
+  second wait's thread blocks on the context's lock while holding the
+  global lock, so `cancel()`, which needs the global lock, blocks the JS
+  thread until the first wait ends: with no timeout, forever.
+
+### The current design
+
+Each wait establishes and releases a PC/SC context of its own, on its own
+thread. `cancel()` and `close()` call `CancelUntilReturned` on each pending
+wait. It sets `cancelled_`, which the wait checks before it calls
+`SCardGetStatusChange`, and calls `SCardCancel` every 5 ms until the wait
+has returned. `Wait-current` and `Wait-teardown` check that:
+
+- every `cancel()`, `close()` and `listReaders()` returns (`JsReturns`)
+- `cancel()` and `close()` end every wait pending at the time
+  (`CancelEnds`)
+- every wait that returns is settled and freed (`Delivered`), and only a
+  cancelled one resolves with `null` (`NullOnlyIfCancelled`)
+- no thread ever blocks on a lock while holding pcsc-lite's global lock
+  (`GlobalLockFree`), and only a wait locks its own context
+  (`OwnContextsUnshared`), so a pending wait can't hold up any other
+  PC/SC call in the process, the monitor's included. This assumes pcscd
+  answers: `SCardEstablishContext`, which each wait now calls, holds the
+  global lock through its round trips to pcscd, so a pcscd that stops
+  answering stalls every PC/SC call in the process, as it would anyway.
+- `SCardCancel` is never called on a released context (`NoCrash`). PC/SC
+  reuses handle values, so such a call could cancel someone else's wait.
+- at teardown, every wait is cancelled, joined and freed
+  (`TeardownFrees`), and teardown completes (`TeardownReturns`)
+
+`Wait-current` and `Wait-teardown` let the retry go on until the wait
+returns (`MaxAttempts = 0`). The code gives up after 200 attempts, about a
+second, so that `cancel()` can't block the JS thread for longer. The model
+has no clock, so with any limit TLC finds the case where the retries run
+out first (`Wait-giveup`). The wait has read `cancelled_` before `cancel()`
+set it, and is still inside `SCardGetStatusChange`, not yet blocked on
+pcscd, every time `SCardCancel` is called. Then `cancel()` returns, the wait
+goes on, and with no timeout its promise stays pending until a reader or
+card changes. That needs the wait to take more than a second to get from
+`cancelled_` to blocking on pcscd, for instance if pcscd is that slow to
+answer. A teardown has no limit (`OnEnvCleanup` keeps trying), so this
+doesn't affect it.
+
+The liveness properties are checked with one pcscd event in all
+(`MaxEvents = 1`), to keep CI short. `Wait-current` also passes with two,
+checked by hand (322k states, about 6 minutes). `Wait-wide` checks the
+invariants with three.
+
+At teardown, Node runs every cleanup hook before any tsfn's finalizer. The
+tsfn's own hook only starts closing it (`Cleanup` in `node_api.cc`), and
+`OnDone` runs afterwards, when Node closes its handles. That is so on Node
+22 and 24, and the model follows it, so the order of `Start()`'s two hooks
+doesn't matter here.
+
+`WaitLifecycle.tla` leaves out the paths where `Start()` can't add its
+cleanup hook or start a thread (the promise is rejected at once), the GC of
+a `Context` with waits pending, and what `Settle` does when `OnDone` runs
+after JS has stopped running (it fails, and the model assumes `OnDone`'s
+`try`/`catch` swallows that). Like the other specs, it models pcsc-lite
+only.
 
 ## What the model leaves out
 

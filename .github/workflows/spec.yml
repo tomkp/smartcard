@@ -1,8 +1,10 @@
 name: Spec
 
-# Model-check the TLA+ specs of the reader monitor (spec/README.md).
-# TLC reads only spec/, so this runs when the specs change. A change to
-# src/reader_monitor.cpp should update the specs in the same PR.
+# Model-check the TLA+ specs of the reader monitor and waitForChange()
+# (spec/README.md). TLC reads only spec/, so this runs when the specs
+# change. A change to src/reader_monitor.cpp, or to waitForChange() in
+# src/async_workers.cpp and src/pcsc_context.cpp, should update the specs
+# in the same PR.
 on:
   push:
     branches: [master]
@@ -31,7 +33,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 21
