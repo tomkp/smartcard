@@ -15,7 +15,7 @@
             "src/reader_monitor.cpp"
         ],
         "include_dirs": [
-            "<!@(node -p \"require('node-addon-api').include\")"
+            "<!(node -p \"require('node-addon-api').include_dir\")"
         ],
         "defines": [
             "NAPI_VERSION=8",
